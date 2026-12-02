@@ -47,6 +47,9 @@ jobs:
         run: ruff check . ../simulator ../scripts --config pyproject.toml
       - name: Test
         run: pytest -q
+      - name: Simulator tests (delivery retries)
+        if: matrix.db == 'sqlite'  # pure logic, no database: once is enough
+        run: pytest -q ../simulator/tests
 
   frontend:
     name: Dashboard build
