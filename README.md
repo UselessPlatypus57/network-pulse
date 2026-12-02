@@ -8,7 +8,8 @@ The interesting part is **telling a real outage from a blip**: a rolling-window 
 
 ## Features
 
-- **Ingestion API**: batched `POST /api/v1/metrics`. Unknown sites are reported back instead of failing the batch.
+- **Ingestion API**: batched `POST /api/v1/metrics`. Unknown sites are reported back instead of failing the batch. It's **idempotent** on `(site_id, ts)`: a resent batch is recognised and ignored, never double-counted.
+- **Effectively-once delivery**: the simulator retries failed batches with exponential backoff and jitter from a bounded buffer. Killing the API for 16 s loses **0 of 640** readings (previously 600 were lost).
 - **Health engine**: per-site status from the strict-majority median of a 30 s window, with N-of-M hysteresis (3 checks to escalate, 4 to clear). A site that stops reporting for 30 s goes OFFLINE.
 - **Unhealthy-sites endpoint**: `GET /api/v1/health/unhealthy` lists every degraded or offline site, worst first, with human-readable reasons (`latency 412ms > 150ms`).
 - **Alerts**: one alert per incident. Opens on degradation, escalates to critical when offline, resolves on recovery with the incident's duration. Optional Slack/Discord webhook.
@@ -93,7 +94,7 @@ curl localhost:8080/api/v1/health/unhealthy
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/api/v1/metrics` | Ingest a batch of samples `{samples: [{site_id, latency_ms, packet_loss_pct, availability_pct, ts?}]}` |
+| `POST` | `/api/v1/metrics` | Ingest a batch of samples `{samples: [{site_id, latency_ms, packet_loss_pct, availability_pct, ts?}]}`. Returns `accepted` / `duplicates` / `rejected`. Send `ts` so retries dedupe. |
 | `GET` | `/api/v1/health/unhealthy` | Degraded + offline sites, worst first, with reasons |
 | `GET` | `/api/v1/health/summary` | Counts by status, open alerts, evaluator liveness and current leader |
 | `GET` | `/api/v1/health/config` | Active thresholds and hysteresis settings |
