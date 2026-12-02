@@ -4,7 +4,9 @@
 
 The interesting part is **telling a real outage from a blip**: a rolling-window median, a minimum sample count, hysteresis, and heartbeat-loss detection. A built-in chaos panel lets you break a site on demand and watch detection, alerting and recovery happen.
 
-▶ **[Watch the demo](docs/demo.mp4)** (18 s, 720p): the Network Pulse dashboard running against the simulated Houston network. GitHub opens it in its built-in video player.
+![Network Pulse dashboard: 40 simulated Houston cell sites on a live map, with one site offline after an injected outage and a critical alert open](docs/dashboard.png)
+
+*An injected outage at HOU-006 (The Heights): the site is marked offline on the map and at the top of the site list, and one critical alert is open.*
 
 ## Features
 
