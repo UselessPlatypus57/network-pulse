@@ -4,7 +4,7 @@
 
 The interesting part is **telling a real outage from a blip**: a rolling-window median, a minimum sample count, hysteresis, and heartbeat-loss detection. A built-in chaos panel lets you break a site on demand and watch detection, alerting and recovery happen.
 
-<!-- Add a screenshot: docs/dashboard.png -->
+▶ **[Watch the demo](docs/demo.mp4)** (18 s, 720p): the Network Pulse dashboard running against the simulated Houston network. GitHub opens it in its built-in video player.
 
 ## Features
 
