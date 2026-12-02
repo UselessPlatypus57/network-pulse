@@ -21,6 +21,9 @@ SITES = Gauge("network_pulse_sites", "Cell sites by current health status", ["st
 OPEN_ALERTS = Gauge("network_pulse_open_alerts", "Currently open alerts", ["severity"])
 
 SAMPLES_INGESTED = Counter("network_pulse_samples_ingested_total", "Metric samples accepted")
+SAMPLES_DUPLICATE = Counter(
+    "network_pulse_samples_duplicate_total", "Samples already stored (retried batches), ignored"
+)
 SAMPLES_REJECTED = Counter("network_pulse_samples_rejected_total", "Metric samples rejected (unknown site)")
 
 EVALUATION_DURATION = Histogram(

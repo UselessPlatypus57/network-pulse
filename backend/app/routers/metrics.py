@@ -1,7 +1,9 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, status
 from sqlalchemy import bindparam, case, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app import observability as obs
@@ -29,6 +31,23 @@ _bump_last_seen = (
 )
 
 
+#: How far ahead of the server clock a sample's timestamp may be before it's clamped.
+MAX_CLOCK_SKEW = timedelta(seconds=5)
+
+
+def _insert_ignoring_duplicates(db: Session, rows: list[dict]) -> int:
+    """INSERT ... ON CONFLICT (site_id, ts) DO NOTHING; return how many rows were new.
+
+    This is what makes ingestion idempotent: a collector that retries a batch
+    (because the response, not the request, was lost) can't double-count
+    readings. Duplicates matter here specifically -- the detector takes a
+    majority of the window, so one spike stored twice could tip it.
+    """
+    insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    stmt = insert(MetricSample).on_conflict_do_nothing(index_elements=["site_id", "ts"]).returning(MetricSample.id)
+    return len(db.execute(stmt, rows).all())
+
+
 @router.post("", response_model=IngestResult, status_code=status.HTTP_202_ACCEPTED)
 def ingest_metrics(batch: MetricBatch, db: Session = Depends(get_db)) -> IngestResult:
     """Accept a batch of health samples from probes/collectors.
@@ -42,23 +61,25 @@ def ingest_metrics(batch: MetricBatch, db: Session = Depends(get_db)) -> IngestR
     known = set(db.scalars(select(Site.id).where(Site.id.in_({s.site_id for s in batch.samples}))))
 
     unknown: set[str] = set()
-    rows: list[MetricSample] = []
+    rows: dict[tuple[str, datetime], dict] = {}  # keyed by the idempotency key
     latest: dict[str, datetime] = {}
     for sample in batch.samples:
         if sample.site_id not in known:
             unknown.add(sample.site_id)
             continue
-        # Don't trust collector clocks that run ahead of ours.
-        ts = min(sample.ts or now, now)
-        rows.append(
-            MetricSample(
-                site_id=sample.site_id,
-                ts=ts,
-                latency_ms=sample.latency_ms,
-                packet_loss_pct=sample.packet_loss_pct,
-                availability_pct=sample.availability_pct,
-            )
-        )
+        ts = sample.ts or now
+        # Clamp clocks running far ahead of ours (they'd keep a dead site looking
+        # fresh), but tolerate small skew: clamping changes the timestamp, and with
+        # it the idempotency key, so a retried sample would no longer dedupe.
+        if ts > now + MAX_CLOCK_SKEW:
+            ts = now
+        rows.setdefault((sample.site_id, ts), {
+            "site_id": sample.site_id,
+            "ts": ts,
+            "latency_ms": sample.latency_ms,
+            "packet_loss_pct": sample.packet_loss_pct,
+            "availability_pct": sample.availability_pct,
+        })
         if sample.site_id not in latest or ts > latest[sample.site_id]:
             latest[sample.site_id] = ts
 
@@ -67,14 +88,17 @@ def ingest_metrics(batch: MetricBatch, db: Session = Depends(get_db)) -> IngestR
         # id order, and a single global lock order is what makes deadlocks
         # impossible. (Unordered, they deadlocked under load at 10k sites.)
         db.execute(_bump_last_seen, [{"b_id": sid, "b_ts": ts} for sid, ts in sorted(latest.items())])
-    db.add_all(rows)
+    stored = _insert_ignoring_duplicates(db, list(rows.values())) if rows else 0
     db.commit()
 
-    accepted = len(rows)
-    obs.SAMPLES_INGESTED.inc(accepted)
-    obs.SAMPLES_REJECTED.inc(len(batch.samples) - accepted)
+    accepted_or_dup = len(batch.samples) - sum(1 for s in batch.samples if s.site_id in unknown)
+    duplicates = accepted_or_dup - stored
+    obs.SAMPLES_INGESTED.inc(stored)
+    obs.SAMPLES_DUPLICATE.inc(duplicates)
+    obs.SAMPLES_REJECTED.inc(len(batch.samples) - accepted_or_dup)
     return IngestResult(
-        accepted=accepted,
-        rejected=len(batch.samples) - accepted,
+        accepted=stored,
+        duplicates=duplicates,
+        rejected=len(batch.samples) - accepted_or_dup,
         unknown_sites=sorted(unknown),
     )

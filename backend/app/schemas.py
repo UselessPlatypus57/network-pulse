@@ -60,8 +60,9 @@ class MetricBatch(BaseModel):
 
 
 class IngestResult(BaseModel):
-    accepted: int
-    rejected: int
+    accepted: int  # newly stored
+    duplicates: int = 0  # already stored (e.g. a retried batch): ignored, not double-counted
+    rejected: int  # unknown site
     unknown_sites: list[str]
 
 

@@ -35,7 +35,7 @@ def test_ingest_reports_unknown_sites_without_failing_batch(client):
     client.put("/api/v1/sites/HOU-001", json=SITE)
     r = client.post("/api/v1/metrics", json={"samples": [sample(), sample("GHOST")]})
     assert r.status_code == 202
-    assert r.json() == {"accepted": 1, "rejected": 1, "unknown_sites": ["GHOST"]}
+    assert r.json() == {"accepted": 1, "duplicates": 0, "rejected": 1, "unknown_sites": ["GHOST"]}
     assert len(client.get("/api/v1/sites/HOU-001/metrics").json()) == 1
 
 
@@ -108,3 +108,46 @@ def test_large_responses_are_gzipped_when_the_client_accepts_it(client):
 
     small = client.get("/healthz", headers={"Accept-Encoding": "gzip"})
     assert "content-encoding" not in small.headers  # under the 1 KB minimum
+
+
+def test_retried_batch_is_not_double_counted(client, db):
+    """Idempotent ingestion: a collector that resends a batch (because the
+    *response* was lost) must not store the readings twice. Duplicates would
+    skew the majority-based detector."""
+    client.put("/api/v1/sites/HOU-001", json=SITE)
+    client.put("/api/v1/sites/HOU-002", json=SITE)
+    batch = {"samples": [
+        {**sample("HOU-001", latency=900), "ts": "2026-01-01T12:00:00Z"},
+        {**sample("HOU-002"), "ts": "2026-01-01T12:00:00Z"},
+        {**sample("HOU-001"), "ts": "2026-01-01T12:00:05Z"},
+    ]}
+    first = client.post("/api/v1/metrics", json=batch).json()
+    retry = client.post("/api/v1/metrics", json=batch).json()
+    assert (first["accepted"], first["duplicates"]) == (3, 0)
+    assert (retry["accepted"], retry["duplicates"]) == (0, 3)
+    from app.models import MetricSample
+
+    assert db.query(MetricSample).filter(MetricSample.site_id == "HOU-001").count() == 2
+
+
+def test_duplicate_within_one_batch_counts_once(client):
+    client.put("/api/v1/sites/HOU-001", json=SITE)
+    s = {**sample(), "ts": "2026-01-01T12:00:00Z"}
+    r = client.post("/api/v1/metrics", json={"samples": [s, s, {**sample("GHOST")}]}).json()
+    assert r == {"accepted": 1, "duplicates": 1, "rejected": 1, "unknown_sites": ["GHOST"]}
+
+
+def test_small_clock_skew_keeps_timestamp_large_skew_is_clamped(client):
+    """Clamping changes the idempotency key, so only clamp clocks that are far off."""
+    from datetime import UTC, datetime, timedelta
+
+    client.put("/api/v1/sites/HOU-001", json=SITE)
+    slightly_ahead = (datetime.now(UTC) + timedelta(seconds=2)).isoformat()
+    batch = {"samples": [{**sample(), "ts": slightly_ahead}]}
+    assert client.post("/api/v1/metrics", json=batch).json()["accepted"] == 1
+    assert client.post("/api/v1/metrics", json=batch).json()["duplicates"] == 1  # retry still dedupes
+
+    way_ahead = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    client.post("/api/v1/metrics", json={"samples": [{**sample(), "ts": way_ahead}]})
+    seen = datetime.fromisoformat(client.get("/api/v1/sites/HOU-001").json()["last_seen_at"])
+    assert seen < datetime.now(UTC) + timedelta(minutes=1)  # clamped, not an hour ahead

@@ -25,6 +25,7 @@ import signal
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 import httpx
 from sites import SiteSpec, catalogue, synthetic_sites
@@ -82,6 +83,9 @@ class SiteSim:
 
         return {
             "site_id": self.spec.id,
+            # The collector's own timestamp is the idempotency key: a retried batch
+            # carries the same ts, so the API recognises and ignores the duplicate.
+            "ts": datetime.fromtimestamp(now, UTC).isoformat(),
             "latency_ms": round(max(1.0, latency), 2),
             "packet_loss_pct": round(min(100.0, max(0.0, loss)), 3),
             "availability_pct": round(min(100.0, max(0.0, avail)), 3),

@@ -85,7 +85,9 @@ class Site(Base):
 
 class MetricSample(Base):
     __tablename__ = "metric_samples"
-    __table_args__ = (Index("ix_metric_samples_site_ts", "site_id", "ts"),)
+    # Unique: one reading per site per instant. This is the idempotency key that
+    # lets collectors retry a batch without double-counting (see routers/metrics.py).
+    __table_args__ = (Index("uq_metric_samples_site_ts", "site_id", "ts", unique=True),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     site_id: Mapped[str] = mapped_column(ForeignKey("sites.id", ondelete="CASCADE"))
