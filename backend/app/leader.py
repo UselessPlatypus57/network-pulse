@@ -11,6 +11,27 @@ releases the lock by itself, so a follower takes over on its next tick. No
 ZooKeeper/etcd needed: the database we already depend on is the arbiter.
 
 SQLite (local dev, tests) is single-process, so there every instance leads.
+
+**Fencing.** A lock alone doesn't stop a *stale* leader from writing. If the
+leader's lock connection dies while a tick is running (DB failover, a network
+blip, a long pause), Postgres frees the lock, a follower takes over, and the
+old leader's in-flight tick still commits. Two evaluators then step each
+site's state machine in the same period, so hysteresis counts twice as fast
+(3 checks to trip become ~2) and status events are duplicated.
+
+So every leadership term is also recorded in the heartbeat row (``claim_term``)
+and every evaluator transaction starts with ``fence``: a ``SELECT ... FOR
+UPDATE`` of that row that only matches while it still names *this* term. Both
+go through the same row lock, so a takeover and an in-flight tick are
+serialised: the tick either commits entirely before the new leader's claim,
+or finds the row changed and rolls back. Correctness no longer depends on
+timing. (This is the fencing-token pattern; the token is the
+(leader, leader_since) pair, which is unique per term.)
+
+The price is that a takeover waits for the old leader's open tick. So that a
+*frozen* old leader (paused VM, stuck thread) can't hold the row forever, a
+fenced transaction that sits idle for ``FENCE_IDLE_TIMEOUT_S`` is terminated
+by Postgres itself, which releases the lock.
 """
 
 from __future__ import annotations
@@ -18,9 +39,14 @@ from __future__ import annotations
 import logging
 import os
 import socket
+from dataclasses import dataclass
+from datetime import datetime
 
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.orm import Session
+
+from app.models import EvaluatorHeartbeat
 
 log = logging.getLogger("network_pulse.leader")
 
@@ -29,6 +55,10 @@ INSTANCE_ID = f"{socket.gethostname()}:{os.getpid()}"
 
 #: Arbitrary application-wide key; every replica must use the same one.
 LOCK_KEY = 726_354_011
+
+#: A fenced transaction idle longer than this is killed by Postgres. A healthy
+#: tick never pauses between statements for more than a fraction of a second.
+FENCE_IDLE_TIMEOUT_S = 15
 
 
 class LeaderLock:
@@ -93,3 +123,50 @@ class LeaderLock:
             except Exception:
                 pass
         self._conn = None
+
+
+class StaleLeaderError(RuntimeError):
+    """Another replica has claimed leadership since this term began."""
+
+
+@dataclass(frozen=True)
+class Term:
+    leader: str
+    since: datetime
+
+
+def claim_term(db: Session, since: datetime, leader: str = INSTANCE_ID) -> Term:
+    """Record a new leadership term in the heartbeat row and commit.
+
+    Call only while holding the leader lock. Locks the row first, so if the
+    previous leader is mid-tick this waits for that tick to commit or roll back.
+    """
+    hb = db.get(EvaluatorHeartbeat, 1, with_for_update=True)
+    if hb is None:
+        hb = EvaluatorHeartbeat(id=1, last_run_at=since)
+        db.add(hb)
+    hb.leader, hb.leader_since = leader, since
+    db.commit()
+    return Term(leader, since)
+
+
+def fence(db: Session, term: Term, idle_timeout_s: float = FENCE_IDLE_TIMEOUT_S) -> None:
+    """Start the current transaction by proving this term is still current.
+
+    Holds the heartbeat row lock until the transaction ends, so no takeover can
+    happen between this check and the commit. Raises ``StaleLeaderError``.
+    """
+    if db.get_bind().dialect.name == "postgresql":
+        # Transaction-scoped: a frozen holder can't block a takeover forever.
+        db.execute(text(f"SET LOCAL idle_in_transaction_session_timeout = '{int(idle_timeout_s * 1000)}ms'"))
+    held = db.scalar(
+        select(EvaluatorHeartbeat.id)
+        .where(
+            EvaluatorHeartbeat.id == 1,
+            EvaluatorHeartbeat.leader == term.leader,
+            EvaluatorHeartbeat.leader_since == term.since,
+        )
+        .with_for_update()
+    )
+    if held is None:
+        raise StaleLeaderError(f"{term.leader} (since {term.since.isoformat()}) is no longer the leader of record")

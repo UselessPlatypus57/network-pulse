@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session  # noqa: E402
 
 from app.config import Settings  # noqa: E402
 from app.db import Base, SessionLocal, engine  # noqa: E402
+from app.evaluator import monitor_state  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models import MetricSample, Site  # noqa: E402
 
@@ -26,6 +27,7 @@ T0 = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
 def fresh_db() -> Iterator[None]:
     Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
+    monitor_state.term = None  # a leader term claimed in a previous test's database
     yield
 
 

@@ -22,7 +22,7 @@ from app.alerts import Notifier, make_notifier, process_transitions
 from app.config import Settings, settings
 from app.db import SessionLocal, engine, utcnow
 from app.health import Transition, WindowStats, classify, step
-from app.leader import INSTANCE_ID, LeaderLock
+from app.leader import INSTANCE_ID, LeaderLock, StaleLeaderError, Term, claim_term, fence
 from app.models import (
     Alert,
     AlertSeverity,
@@ -49,6 +49,7 @@ class MonitorState:
     runs: int = 0
     role: str = "starting"  # "leader" | "follower"
     leader_since: datetime | None = None
+    term: Term | None = None  # the leadership term this process has claimed, if any
 
 
 monitor_state = MonitorState()
@@ -185,19 +186,32 @@ def update_gauges(db: Session) -> None:
 
 def write_heartbeat() -> None:
     """Publish this tick to the shared heartbeat row. Uses a fresh session,
-    because the evaluation's own session may have been rolled back."""
+    because the evaluation's own session may have been rolled back. Fenced
+    like the tick itself, so a stale leader can't overwrite the new one's."""
+    if monitor_state.term is None:
+        return
     try:
         with SessionLocal() as db:
-            hb = db.get(EvaluatorHeartbeat, 1) or EvaluatorHeartbeat(id=1)
-            hb.leader = INSTANCE_ID
-            hb.leader_since = monitor_state.leader_since or utcnow()
+            fence(db, monitor_state.term)
+            hb = db.get(EvaluatorHeartbeat, 1)
             hb.last_run_at = monitor_state.last_run_at or utcnow()
             hb.last_duration_ms = monitor_state.last_duration_ms
             hb.last_error = monitor_state.last_error
-            db.add(hb)
             db.commit()
+    except StaleLeaderError:
+        pass  # already logged and counted by run_once
     except Exception:
         log.exception("could not write evaluator heartbeat")
+
+
+def _claim_term() -> Term:
+    """Become the leader of record (see ``app.leader``) before the first write."""
+    since = utcnow()  # fresh every claim: a token must never be reused across terms
+    monitor_state.leader_since = since
+    with SessionLocal() as db:
+        monitor_state.term = claim_term(db, since)
+    log.info("%s claimed the leader term starting %s", INSTANCE_ID, since.isoformat())
+    return monitor_state.term
 
 
 def _set_role(is_leader: bool) -> None:
@@ -208,6 +222,7 @@ def _set_role(is_leader: bool) -> None:
             log.info("%s became the evaluation leader", INSTANCE_ID)
         else:
             log.info("%s standing by as a follower (another replica leads)", INSTANCE_ID)
+            monitor_state.term = None
         monitor_state.role = role
     obs.IS_LEADER.set(1 if is_leader else 0)
 
@@ -216,7 +231,12 @@ def run_once(cfg: Settings = settings, notifier: Notifier | None = None) -> list
     started = time.perf_counter()
     with SessionLocal() as db:
         try:
+            term = monitor_state.term or _claim_term()
+            # Each write transaction begins by proving we're still the leader of
+            # record, and holds that proof (a row lock) until it commits.
+            fence(db, term)
             transitions = evaluate_all(db, cfg, listening_since=monitor_state.started_at)
+            fence(db, term)
             process_transitions(db, transitions, notifier or default_notifier)
             if monitor_state.runs % 60 == 0:
                 prune_old_samples(db, cfg)
@@ -226,6 +246,14 @@ def run_once(cfg: Settings = settings, notifier: Notifier | None = None) -> list
             obs.EVALUATION_LAST_SUCCESS.set(time.time())
             monitor_state.last_error = None
             return transitions
+        except StaleLeaderError as exc:
+            # Lost leadership mid-tick and another replica has taken over.
+            # Discard this tick; the next ensure() demotes us or we re-claim.
+            db.rollback()
+            obs.EVALUATION_FENCED.inc()
+            monitor_state.term = None
+            log.warning("tick discarded, fenced off: %s", exc)
+            return []
         except Exception as exc:  # keep the loop alive; surface the error
             db.rollback()
             obs.EVALUATION_ERRORS.inc()

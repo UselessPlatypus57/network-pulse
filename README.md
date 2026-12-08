@@ -20,7 +20,7 @@ The interesting part is **telling a real outage from a blip**: a rolling-window 
 - **Load-tested to 10,000 sites**: a scale mode in the simulator plus `scripts/benchmark.py`. Load testing found an ORM write bottleneck and a Postgres deadlock; after fixing both, evaluation at 10k sites went from 3.2 s to 0.9 s per tick with no lost data (see [ARCHITECTURE.md](ARCHITECTURE.md#measured-at-scale)).
 - **Chaos testing**: inject latency, packet loss, outage or *flapping* (which should **not** alert) from the UI or API.
 - **Self-monitoring**: `/healthz`, `/readyz`, an evaluator heartbeat shown in the UI, and Prometheus `/metrics`, so you can tell when the monitor itself is broken.
-- **High availability**: run several API replicas (`--scale api=2`). A Postgres advisory lock elects one evaluator; if it dies, another replica takes over within one tick (measured: 6.4 s after a hard kill, no false alerts). The database itself enforces one open alert per site.
+- **High availability**: run several API replicas (`--scale api=2`). A Postgres advisory lock elects one evaluator; if it dies, another replica takes over within one tick (measured: 6.4 s after a hard kill, no false alerts). A **fencing token** stops a leader that lost the lock mid-tick from writing alongside its successor. The database itself enforces one open alert per site.
 - **Maintenance windows**: put a site into planned maintenance from the dashboard or API. It won't alert or count against uptime, and when the window ends it's re-checked from scratch, so if the work broke it, it pages immediately.
 
 ## Quick start (Docker)
