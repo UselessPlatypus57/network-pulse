@@ -104,12 +104,94 @@ def test_webhook_payload_shapes():
     assert "OFFLINE" in generic["text"]
 
 
-def test_webhook_failure_is_swallowed(monkeypatch):
-    def boom(*a, **kw):
-        raise httpx.ConnectError("unreachable")
+class FakeWebhook:
+    """Scripted endpoint: each POST pops the next response (int status or exception)."""
 
-    monkeypatch.setattr(httpx, "post", boom)
-    assert WebhookNotifier("https://example.test/hook")._send(_event()) is False
+    def __init__(self, *script):
+        self.script = list(script)
+        self.calls: list[str] = []
+
+    def __call__(self, url, body):
+        self.calls.append(body["event"]["kind"])
+        step = self.script.pop(0) if self.script else 200
+        if isinstance(step, Exception):
+            raise step
+        status, headers = step if isinstance(step, tuple) else (step, {})
+        return httpx.Response(status, headers=headers, request=httpx.Request("POST", url))
+
+
+class FakeTime:
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def clock(self):
+        return self.now
+
+    def sleep(self, s):
+        self.sleeps.append(s)
+        self.now += s
+
+
+def _notifier(hook, clock=None, **kw):
+    clock = clock or FakeTime()
+    return WebhookNotifier("https://example.test/hook", post=hook, sleep=clock.sleep, clock=clock.clock,
+                           jitter=lambda lo, hi: hi, **kw)
+
+
+def test_webhook_retries_transient_failures_with_backoff():
+    hook = FakeWebhook(httpx.ConnectError("refused"), 502, 503)
+    clock = FakeTime()
+    assert _notifier(hook, clock).deliver(_event()) is True
+    assert len(hook.calls) == 4
+    assert clock.sleeps == [1.0, 2.0, 4.0]  # exponential (jitter pinned to the cap)
+
+
+def test_webhook_honours_retry_after_on_429():
+    hook = FakeWebhook((429, {"Retry-After": "7"}))
+    clock = FakeTime()
+    assert _notifier(hook, clock).deliver(_event()) is True
+    assert clock.sleeps == [7.0]
+
+
+def test_webhook_does_not_retry_permanent_rejection():
+    hook = FakeWebhook(404)
+    assert _notifier(hook).deliver(_event()) is False
+    assert len(hook.calls) == 1
+
+
+def test_webhook_gives_up_after_max_age():
+    hook = FakeWebhook(*[503] * 100)
+    clock = FakeTime()
+    assert _notifier(hook, clock, max_age_s=60).deliver(_event()) is False
+    assert clock.now <= 60 and len(hook.calls) < 10
+
+
+def test_webhook_delivers_in_order_through_a_rate_limit():
+    """An incident's events must arrive opened -> escalated -> resolved even
+    when the endpoint rate-limits mid-way (the old 2-thread pool could reorder
+    them and dropped every 429)."""
+    hook = FakeWebhook(200, (429, {"Retry-After": "0"}), 200, 200)
+    notifier = WebhookNotifier("https://example.test/hook", post=hook)
+    for kind in ("opened", "escalated", "resolved"):
+        notifier.notify(_event(kind))
+    notifier.close(timeout_s=5)
+    assert hook.calls == ["opened", "escalated", "escalated", "resolved"]
+
+
+def test_webhook_queue_is_bounded():
+    gate = __import__("threading").Event()
+
+    def slow(url, body):
+        gate.wait(5)
+        return httpx.Response(200, request=httpx.Request("POST", url))
+
+    notifier = WebhookNotifier("https://example.test/hook", post=slow, max_queue=2)
+    for _ in range(10):  # never blocks the caller, whatever the endpoint does
+        notifier.notify(_event())
+    assert notifier._queue.qsize() <= 2
+    gate.set()
+    notifier.close(timeout_s=5)
 
 
 def test_window_uses_strict_majority_median(db):

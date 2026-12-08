@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from app import __version__, observability
 from app.config import settings
 from app.db import get_db, init_db
-from app.evaluator import evaluation_loop
+from app.evaluator import default_notifier, evaluation_loop
 from app.routers import alerts, chaos, health, metrics, sites, uptime
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -31,6 +31,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+    # Alerts raised just before shutdown (e.g. "resolved") still get a few
+    # seconds to reach the webhook instead of dying with the process.
+    await asyncio.to_thread(default_notifier.close, 5.0)
 
 
 def create_app() -> FastAPI:

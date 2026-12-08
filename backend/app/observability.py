@@ -36,7 +36,12 @@ EVALUATION_LAST_SUCCESS = Gauge(
 )
 IS_LEADER = Gauge("network_pulse_evaluator_is_leader", "1 if this replica currently leads evaluation")
 TRANSITIONS = Counter("network_pulse_status_transitions_total", "Site status changes", ["to"])
-NOTIFICATIONS = Counter("network_pulse_alert_notifications_total", "Webhook deliveries", ["result"])
+NOTIFICATIONS = Counter(
+    "network_pulse_alert_notifications_total",
+    "Webhook delivery outcomes: sent, retried (one per retry) or dropped (gave up)",
+    ["result"],
+)
+NOTIFICATION_QUEUE = Gauge("network_pulse_alert_notification_queue", "Alert events waiting to be sent")
 
 HTTP_REQUESTS = Counter("network_pulse_http_requests_total", "HTTP requests", ["method", "route", "status"])
 HTTP_LATENCY = Histogram("network_pulse_http_request_duration_seconds", "HTTP request latency", ["method", "route"])
