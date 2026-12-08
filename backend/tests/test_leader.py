@@ -4,7 +4,7 @@ import threading
 import time
 
 import pytest
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError
 
 from app import observability as obs
 from app.db import SessionLocal, engine, utcnow
@@ -145,6 +145,8 @@ def test_frozen_leader_cannot_block_takeover_forever():
         started = time.monotonic()
         claim_term(b, utcnow(), leader="replica-b:1")  # blocks until Postgres kills a's tx
         assert 0.5 < time.monotonic() - started < 5
-        with pytest.raises(OperationalError):  # the frozen leader's tick can't commit
+        # The frozen leader's tick can't commit. (psycopg surfaces the server's kill as
+        # InternalError on Linux, OperationalError on Windows: both are DBAPIErrors.)
+        with pytest.raises(DBAPIError):
             a.get(Site, "HOU-X")
             a.commit()
