@@ -59,9 +59,10 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False
 
 
 def init_db(bind: Engine | None = None) -> None:
-    from app import models  # noqa: F401  (register tables)
+    """Create the schema, or bring an existing database up to it (see app.schema)."""
+    from app.schema import reconcile
 
-    Base.metadata.create_all(bind=bind or engine)
+    reconcile(bind or engine)
 
 
 def get_db() -> Iterator[Session]:
