@@ -22,6 +22,8 @@ export interface Site {
   window_latency_ms: number | null;
   window_packet_loss_pct: number | null;
   window_availability_pct: number | null;
+  /** Seconds the collector clock is behind ours (negative = ahead); timestamps are corrected by this. */
+  clock_offset_s: number | null;
 }
 
 export interface EvaluatorStatus {

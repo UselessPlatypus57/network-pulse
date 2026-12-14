@@ -96,12 +96,15 @@ class SiteSim:
 class Simulator:
     def __init__(
         self, api_url: str, interval_s: float, blip_rate: float, incident_rate: float, seed: int | None,
-        extra_sites: int = 0, buffer_max: int = 50_000,
+        extra_sites: int = 0, buffer_max: int = 50_000, clock_skew_s: float = 0.0,
     ):
         # Fail fast on connect (a dead API is refused in ms on Linux, but ~2 s on
         # Windows): a slow failure would stall the loop and drop the sampling rate.
         self.api = httpx.Client(base_url=api_url.rstrip("/"), timeout=httpx.Timeout(5.0, connect=0.5))
         self.interval_s = interval_s
+        # Pretend this collector's clock is off (positive = ahead) to exercise the
+        # API's clock correction. Every timestamp we send comes from self.clock().
+        self.clock_skew_s = clock_skew_s
         self.blip_rate = blip_rate
         self.incident_rate = incident_rate
         self.rng = random.Random(seed)
@@ -155,9 +158,12 @@ class Simulator:
             s.incident_until = now + duration
             log.info("organic %s incident on %s for %ds", s.incident_kind, s.spec.id, duration)
 
+    def clock(self) -> float:
+        return time.time() + self.clock_skew_s
+
     def collect(self) -> list[dict]:
         """One reading per reporting site for this tick."""
-        now = time.time()
+        now = self.clock()
         faults = self.active_faults()
         batch = []
         for s in self.sites:
@@ -170,7 +176,11 @@ class Simulator:
     def _post(self, chunk: list[dict]) -> None:
         """Send one batch, classifying failures for the delivery queue."""
         try:
-            resp = self.api.post("/api/v1/metrics", json={"samples": chunk})
+            # sent_at is stamped per attempt, not per batch: the API reads our clock
+            # error from it, and a stamp from the first attempt would count the
+            # retry delay as clock error.
+            sent_at = datetime.fromtimestamp(self.clock(), UTC).isoformat()
+            resp = self.api.post("/api/v1/metrics", json={"samples": chunk, "sent_at": sent_at})
         except httpx.TransportError as exc:  # refused, reset, timed out: the API may be restarting
             raise RetryableError(f"{type(exc).__name__}: {exc}") from exc
         if resp.status_code == 429 or resp.status_code >= 500:
@@ -221,12 +231,15 @@ def main() -> None:
                    help="add N synthetic sites around Houston for scale testing")
     p.add_argument("--buffer-max", type=int, default=int(os.getenv("SIM_BUFFER_MAX", "50000")),
                    help="max samples held for retry while the API is unreachable (oldest dropped first)")
+    p.add_argument("--clock-skew", type=float, default=float(os.getenv("SIM_CLOCK_SKEW_S", "0")),
+                   help="run this collector's clock N seconds fast (negative = slow), to test clock correction")
     args = p.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)  # one log line per request is noise at scale
     sim = Simulator(
-        args.api, args.interval, args.blip_rate, args.incident_rate, args.seed, args.extra_sites, args.buffer_max
+        args.api, args.interval, args.blip_rate, args.incident_rate, args.seed, args.extra_sites, args.buffer_max,
+        args.clock_skew,
     )
     signal.signal(signal.SIGINT, sim.stop)
     signal.signal(signal.SIGTERM, sim.stop)

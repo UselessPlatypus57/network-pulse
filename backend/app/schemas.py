@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -38,6 +38,11 @@ class SiteOut(BaseModel):
     window_latency_ms: float | None
     window_packet_loss_pct: float | None
     window_availability_pct: float | None
+    clock_offset_s: float | None = Field(
+        default=None,
+        description="How far the collector's clock is behind the server's, in seconds (negative = ahead). "
+        "Sample timestamps are corrected by this much; 0 = in sync, null = collector doesn't send sent_at.",
+    )
 
     @field_validator("reasons", mode="before")
     @classmethod
@@ -57,6 +62,16 @@ class MetricIn(BaseModel):
 
 class MetricBatch(BaseModel):
     samples: list[MetricIn] = Field(min_length=1, max_length=5_000)
+    sent_at: datetime | None = Field(
+        default=None,
+        description="The collector's clock when it sent this request (stamp it again on every retry). "
+        "Lets the server measure and correct a collector clock that is off.",
+    )
+
+    @field_validator("sent_at")
+    @classmethod
+    def _assume_utc(cls, v: datetime | None) -> datetime | None:
+        return v.replace(tzinfo=UTC) if v is not None and v.tzinfo is None else v
 
 
 class IngestResult(BaseModel):

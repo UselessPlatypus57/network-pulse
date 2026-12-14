@@ -11,14 +11,17 @@ failed with HTTP 500 while the dashboard showed all sites offline.
 makes, which are additive:
 
 1. create missing tables;
-2. create every index the models declare that the database lacks. Before a
+2. add missing columns that are nullable and have no constraints. Existing
+   rows get NULL, which the model already allows, and Postgres does this
+   without rewriting the table;
+3. create every index the models declare that the database lacks. Before a
    UNIQUE index is built, rows that would violate it are repaired (see
    ``UNIQUE_REPAIRS``), otherwise the build fails on old data;
-3. drop indexes that a newer one replaced (``RETIRED_INDEXES``). An index
+4. drop indexes that a newer one replaced (``RETIRED_INDEXES``). An index
    nobody uses still costs a write on every insert into a hot table;
-4. refuse to start if a model column is missing. That can't be fixed
-   without knowing what to put in it, and failing loudly at boot beats
-   failing on every request.
+5. refuse to start if any other model column is missing (NOT NULL, keyed,
+   unique). That can't be fixed without knowing what to put in it, and
+   failing loudly at boot beats failing on every request.
 
 All of it runs in one transaction (Postgres DDL is transactional, so a
 failure leaves the old schema untouched) under an advisory lock, so API
@@ -34,8 +37,9 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 
-from sqlalchemy import inspect, text
+from sqlalchemy import Column, inspect, text
 from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.schema import CreateColumn
 
 from app.db import Base
 
@@ -79,6 +83,17 @@ RETIRED_INDEXES: dict[str, str] = {
 }
 
 
+def _addable(column: Column) -> bool:
+    """Can this column be added to a table that already has rows, with no data decision?"""
+    return (
+        column.nullable is True
+        and column.server_default is None
+        and not column.primary_key
+        and not column.unique
+        and not column.foreign_keys
+    )
+
+
 def reconcile(engine: Engine) -> list[str]:
     """Make the database match the models. Idempotent; returns what it changed."""
     from app import models  # noqa: F401  (register tables)
@@ -98,12 +113,17 @@ def reconcile(engine: Engine) -> list[str]:
             if table.name not in existing_tables:
                 continue  # just created, complete by definition
             columns = {c["name"] for c in insp.get_columns(table.name)}
-            missing = [c.name for c in table.columns if c.name not in columns]
-            if missing:
+            missing = [c for c in table.columns if c.name not in columns]
+            blocked = [c.name for c in missing if not _addable(c)]
+            if blocked:
                 raise SchemaDriftError(
-                    f"table {table.name} is missing column(s) {', '.join(missing)}. "
+                    f"table {table.name} is missing column(s) {', '.join(blocked)}. "
                     "This needs a real migration; for local data, `docker compose down -v` recreates it."
                 )
+            for column in missing:
+                ddl = CreateColumn(column).compile(dialect=conn.dialect)
+                conn.execute(text(f"ALTER TABLE {table.name} ADD COLUMN {ddl}"))
+                actions.append(f"added column {table.name}.{column.name}")
 
             have = {ix["name"] for ix in insp.get_indexes(table.name)}
             for index in sorted(table.indexes, key=lambda ix: ix.name or ""):

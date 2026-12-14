@@ -46,6 +46,7 @@ services:
       SIM_INTERVAL_S: ${SIM_INTERVAL_S:-5}
       SIM_INCIDENT_RATE: ${SIM_INCIDENT_RATE:-0.0004}
       SIM_EXTRA_SITES: ${SIM_EXTRA_SITES:-0}  # scale testing: add N synthetic sites
+      SIM_CLOCK_SKEW_S: ${SIM_CLOCK_SKEW_S:-0}  # e.g. -60: collector clock a minute slow
     depends_on:
       api:
         condition: service_healthy

@@ -79,6 +79,11 @@ class Site(Base):
     window_packet_loss_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
     window_availability_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
 
+    # How far the reporting collector's clock is behind ours, in seconds
+    # (negative = ahead). Ingest adds it to sample timestamps; see routers/metrics.py.
+    # NULL until a batch carrying `sent_at` arrives.
+    clock_offset_s: Mapped[float | None] = mapped_column(Float, nullable=True)
+
     samples: Mapped[list[MetricSample]] = relationship(back_populates="site", cascade="all, delete-orphan")
     alerts: Mapped[list[Alert]] = relationship(back_populates="site", cascade="all, delete-orphan")
 

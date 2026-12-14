@@ -76,6 +76,21 @@ def test_reconcile_reports_what_it_changed_and_is_idempotent(db):
     assert reconcile(engine) == []
 
 
+def test_missing_nullable_column_is_added(db, client):
+    """An older database lacks sites.clock_offset_s. It's nullable with no
+    constraint, so it can be added in place; ingest then works as before."""
+    db.execute(text("ALTER TABLE sites DROP COLUMN clock_offset_s"))
+    db.commit()
+    assert reconcile(engine) == ["added column sites.clock_offset_s"]
+    assert reconcile(engine) == []
+
+    client.put("/api/v1/sites/HOU-001", json={"name": "x", "latitude": 29.7, "longitude": -95.3})
+    sample = {"site_id": "HOU-001", "latency_ms": 40, "packet_loss_pct": 0, "availability_pct": 100}
+    r = client.post("/api/v1/metrics", json={"samples": [sample], "sent_at": "2020-01-01T00:00:00Z"})
+    assert r.status_code == 202
+    assert client.get("/api/v1/sites/HOU-001").json()["clock_offset_s"] > 0
+
+
 def test_missing_column_fails_fast_instead_of_on_every_request(db):
     db.execute(text("ALTER TABLE chaos_faults DROP COLUMN expires_at"))
     db.commit()
