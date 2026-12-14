@@ -277,3 +277,68 @@ def test_database_rejects_a_second_open_alert_for_a_site(db):
     with pytest.raises(IntegrityError):
         db.commit()
     db.rollback()
+
+
+class GatedChat:
+    """A chat webhook whose first POST blocks until released, so an alert
+    storm piles up in the queue behind it (as it does behind a 429)."""
+
+    def __init__(self):
+        self.gate = __import__("threading").Event()
+        self.texts: list[str] = []
+
+    def __call__(self, url, body):
+        self.texts.append(body.get("text") or body.get("content"))
+        if len(self.texts) == 1:
+            self.gate.wait(5)
+        return httpx.Response(200, request=httpx.Request("POST", url))
+
+    def sites(self) -> list[str]:
+        return [line.split("] ")[1].split(" ")[0] for t in self.texts for line in t.splitlines() if "] " in line]
+
+
+def _storm(url, n=40, reason="no data for 40s (heartbeat lost)", **kw):
+    hook = GatedChat()
+    notifier = WebhookNotifier(url, post=hook, **kw)
+    for i in range(n):
+        notifier.notify(AlertEvent("opened", i, f"HOU-{i:03d}", "Montrose", AlertSeverity.CRITICAL,
+                                   SiteStatus.OFFLINE, reason, T0))
+    hook.gate.set()
+    notifier.close(timeout_s=5)
+    return hook
+
+
+def test_chat_webhook_coalesces_a_storm_into_few_messages_in_order():
+    hook = _storm("https://hooks.slack.com/services/x")
+    # 1 (sent before the storm queued up) + 25 + 14 (max_batch=25), instead of 40 posts.
+    assert len(hook.texts) == 3
+    assert hook.texts[1].startswith("25 alert updates:")
+    assert hook.sites() == [f"HOU-{i:03d}" for i in range(40)]  # nothing lost or reordered
+
+
+def test_discord_batches_respect_its_2000_character_limit():
+    hook = _storm("https://discord.com/api/webhooks/1/x", reason="latency 412ms > 150ms; " * 4)
+    assert all(len(t) <= 2000 for t in hook.texts)
+    assert len(hook.texts) > 3  # the size limit, not max_batch, split these
+    assert hook.sites() == [f"HOU-{i:03d}" for i in range(40)]
+
+
+def test_lone_alert_is_sent_as_before():
+    hook = _storm("https://hooks.slack.com/services/x", n=1)
+    assert len(hook.texts) == 1 and "alert updates" not in hook.texts[0]
+
+
+def test_generic_webhook_is_never_coalesced():
+    """Machine receivers expect one event per request (e.g. keyed on alert_id)."""
+    seen = []
+
+    def post(url, body):
+        seen.append(body["event"]["alert_id"])
+        return httpx.Response(200, request=httpx.Request("POST", url))
+
+    notifier = WebhookNotifier("https://example.test/hook", post=post)
+    for i in range(10):
+        notifier.notify(AlertEvent("opened", i, "HOU-001", "Montrose", AlertSeverity.WARNING,
+                                   SiteStatus.DEGRADED, "x", T0))
+    notifier.close(timeout_s=5)
+    assert seen == list(range(10))

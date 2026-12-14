@@ -45,6 +45,10 @@ NOTIFICATIONS = Counter(
     "Webhook delivery outcomes: sent, retried (one per retry) or dropped (gave up)",
     ["result"],
 )
+NOTIFICATION_REQUESTS = Counter(
+    "network_pulse_alert_notification_requests_total",
+    "Successful webhook POSTs (each may carry several coalesced chat alerts)",
+)
 NOTIFICATION_QUEUE = Gauge("network_pulse_alert_notification_queue", "Alert events waiting to be sent")
 
 HTTP_REQUESTS = Counter("network_pulse_http_requests_total", "HTTP requests", ["method", "route", "status"])

@@ -16,6 +16,7 @@ import queue
 import random
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -88,6 +89,19 @@ def _retry_after_s(resp: httpx.Response) -> float | None:
         return None
 
 
+#: Per-message text limits. Discord rejects content over 2,000 characters; Slack
+#: accepts far more but recommends staying under 4,000 for readability.
+CHAT_TEXT_LIMIT = {"discord": 2000, "slack": 3500}
+
+
+def _style_for(url: str) -> str:
+    if "discord.com" in url or "discordapp.com" in url:
+        return "discord"
+    if "hooks.slack.com" in url:
+        return "slack"
+    return "generic"
+
+
 class WebhookNotifier:
     """Posts alert events to a Slack/Discord/generic JSON webhook.
 
@@ -102,6 +116,14 @@ class WebhookNotifier:
       about one message per second and answers 429 + ``Retry-After``). Sending
       in parallel only gets more of an alert storm rejected; serialising and
       honouring ``Retry-After`` gets all of it through.
+    - *Coalescing (chat only).* Serialising alone means the 40th page of a
+      40-site outage arrives ~40 s late. So when events are already waiting,
+      Slack/Discord get them as **one message** (up to ``max_batch`` events
+      and the platform's text limit). This is natural batching: the sender
+      never waits to fill a batch, so a lone alert goes out as fast as before;
+      batches only form when the endpoint is the bottleneck, and grow with the
+      backlog. Generic webhooks stay one event per request, because machine
+      receivers (an incident tool keyed on each alert, say) expect that shape.
     - *Retries.* Transport errors, 408, 429 and 5xx are retried with
       exponential backoff and full jitter. Other 4xx (bad URL, revoked token)
       are permanent and dropped at once.
@@ -116,6 +138,7 @@ class WebhookNotifier:
         timeout_s: float = 3.0,
         *,
         max_queue: int = 1000,
+        max_batch: int = 25,
         max_age_s: float = 600.0,
         base_backoff_s: float = 1.0,
         max_backoff_s: float = 30.0,
@@ -125,7 +148,9 @@ class WebhookNotifier:
         jitter: Callable[[float, float], float] = random.uniform,
     ) -> None:
         self.url = url
+        self.style = _style_for(url)
         self.timeout_s = timeout_s
+        self.max_batch = max_batch
         self.max_age_s = max_age_s
         self.base_backoff_s = base_backoff_s
         self.max_backoff_s = max_backoff_s
@@ -136,12 +161,19 @@ class WebhookNotifier:
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
 
-    def payload(self, event: AlertEvent) -> dict:
-        text = event.message()
-        if "discord.com" in self.url or "discordapp.com" in self.url:
+    def payload(self, events: AlertEvent | list[AlertEvent]) -> dict:
+        events = [events] if isinstance(events, AlertEvent) else events
+        if len(events) == 1:
+            text = events[0].message()
+        else:
+            text = f"{len(events)} alert updates:\n" + "\n".join(e.message() for e in events)
+        if self.style == "discord":
             return {"content": text}
-        if "hooks.slack.com" in self.url:
+        if self.style == "slack":
             return {"text": text}
+        if len(events) != 1:
+            raise ValueError("generic webhooks are sent one event per request")
+        event = events[0]
         return {
             "text": text,
             "event": {
@@ -180,53 +212,93 @@ class WebhookNotifier:
                 self._thread.start()
 
     def _run(self) -> None:
-        while (item := self._queue.get()) is not None:
-            enqueued_at, event = item
+        pending: deque[tuple[float, AlertEvent]] = deque()  # taken off the queue, not yet sent
+        stopping = False
+        while pending or not stopping:
+            if not pending:
+                item = self._queue.get()  # block only when there's nothing to send
+                if item is None:
+                    stopping = True
+                    continue
+                pending.append(item)
+            # Take whatever else is *already* waiting, but never wait for more.
+            while not stopping and len(pending) < self.max_batch:
+                try:
+                    item = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                if item is None:
+                    stopping = True
+                else:
+                    pending.append(item)
+            batch = self._take_batch(pending)
+            events = [event for _, event in batch]
             try:
-                self.deliver(event, enqueued_at)
-            except Exception:  # never let one bad event kill the sender
-                obs.NOTIFICATIONS.labels("dropped").inc()
-                log.exception("webhook sender failed on alert %s", event.alert_id)
-            obs.NOTIFICATION_QUEUE.set(self._queue.qsize())
+                self.deliver(events, enqueued_at=batch[0][0])
+            except Exception:  # never let one bad batch kill the sender
+                obs.NOTIFICATIONS.labels("dropped").inc(len(events))
+                log.exception("webhook sender failed on alert(s) %s", [e.alert_id for e in events])
+            obs.NOTIFICATION_QUEUE.set(self._queue.qsize() + len(pending))
 
-    def deliver(self, event: AlertEvent, enqueued_at: float | None = None) -> bool:
-        """Send one event, retrying until it lands, is rejected or gets too old."""
+    def _take_batch(self, pending: deque[tuple[float, AlertEvent]]) -> list[tuple[float, AlertEvent]]:
+        """Pop the longest prefix of ``pending`` that fits in one message (at least one event)."""
+        batch = [pending.popleft()]
+        if self.style == "generic":
+            return batch
+        limit = CHAT_TEXT_LIMIT[self.style]
+        header = len(f"{self.max_batch} alert updates:")
+        size = header + 1 + len(batch[0][1].message())
+        while pending and len(batch) < self.max_batch:
+            line = len(pending[0][1].message()) + 1
+            if size + line > limit:
+                break
+            size += line
+            batch.append(pending.popleft())
+        return batch
+
+    def deliver(self, events: AlertEvent | list[AlertEvent], enqueued_at: float | None = None) -> bool:
+        """Send one message, retrying until it lands, is rejected or gets too old.
+        ``enqueued_at`` is the oldest event's, so the age limit holds for all of them."""
+        events = [events] if isinstance(events, AlertEvent) else events
         enqueued_at = self._clock() if enqueued_at is None else enqueued_at
+        ids = [e.alert_id for e in events]
         attempt = 0
         while True:
             try:
-                retry_after = self._attempt(event)
+                retry_after = self._attempt(events)
             except PermanentDeliveryError as exc:
-                obs.NOTIFICATIONS.labels("dropped").inc()
-                log.error("webhook rejected alert %s, not retrying: %s", event.alert_id, exc)
+                obs.NOTIFICATIONS.labels("dropped").inc(len(events))
+                log.error("webhook rejected alert(s) %s, not retrying: %s", ids, exc)
                 return False
             if retry_after is None:
-                obs.NOTIFICATIONS.labels("sent").inc()
+                obs.NOTIFICATIONS.labels("sent").inc(len(events))
+                obs.NOTIFICATION_REQUESTS.inc()
                 return True
 
             # Full jitter: anywhere in [0, cap]. The server's Retry-After wins.
             cap = min(self.max_backoff_s, self.base_backoff_s * 2**attempt)
             delay = retry_after if retry_after >= 0 else self._jitter(0, cap)
             if self._clock() + delay - enqueued_at > self.max_age_s:
-                obs.NOTIFICATIONS.labels("dropped").inc()
-                log.error("giving up on alert %s (%s) after %d attempts", event.alert_id, event.kind, attempt + 1)
+                obs.NOTIFICATIONS.labels("dropped").inc(len(events))
+                log.error("giving up on alert(s) %s after %d attempts", ids, attempt + 1)
                 return False
             obs.NOTIFICATIONS.labels("retried").inc()
             self._sleep(delay)
             attempt += 1
 
-    def _attempt(self, event: AlertEvent) -> float | None:
+    def _attempt(self, events: list[AlertEvent]) -> float | None:
         """One POST. ``None`` = delivered; a number = retry after that many
         seconds (-1 = use backoff). Raises ``PermanentDeliveryError``."""
+        ids = [e.alert_id for e in events]
         try:
-            resp = self._post(self.url, self.payload(event))
+            resp = self._post(self.url, self.payload(events))
         except httpx.HTTPError as exc:  # timeouts, connection refused, DNS...
-            log.warning("webhook unreachable for alert %s: %s", event.alert_id, exc)
+            log.warning("webhook unreachable for alert(s) %s: %s", ids, exc)
             return -1
         if resp.is_success:
             return None
         if resp.status_code in (408, 429) or resp.status_code >= 500:
-            log.warning("webhook returned %s for alert %s, will retry", resp.status_code, event.alert_id)
+            log.warning("webhook returned %s for alert(s) %s, will retry", resp.status_code, ids)
             ra = _retry_after_s(resp)
             return -1 if ra is None else ra
         raise PermanentDeliveryError(f"HTTP {resp.status_code}")
