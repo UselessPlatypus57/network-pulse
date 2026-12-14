@@ -279,18 +279,14 @@ def test_database_rejects_a_second_open_alert_for_a_site(db):
     db.rollback()
 
 
-class GatedChat:
-    """A chat webhook whose first POST blocks until released, so an alert
-    storm piles up in the queue behind it (as it does behind a 429)."""
+class ChatHook:
+    """Records each chat message posted to it."""
 
     def __init__(self):
-        self.gate = __import__("threading").Event()
         self.texts: list[str] = []
 
     def __call__(self, url, body):
         self.texts.append(body.get("text") or body.get("content"))
-        if len(self.texts) == 1:
-            self.gate.wait(5)
         return httpx.Response(200, request=httpx.Request("POST", url))
 
     def sites(self) -> list[str]:
@@ -298,28 +294,31 @@ class GatedChat:
 
 
 def _storm(url, n=40, reason="no data for 40s (heartbeat lost)", **kw):
-    hook = GatedChat()
+    """Queue a whole storm *before* the sender starts (as happens while it waits
+    out a 429), so the batches don't depend on thread timing."""
+    hook = ChatHook()
     notifier = WebhookNotifier(url, post=hook, **kw)
+    start_sender = notifier._ensure_sender
+    notifier._ensure_sender = lambda: None
     for i in range(n):
         notifier.notify(AlertEvent("opened", i, f"HOU-{i:03d}", "Montrose", AlertSeverity.CRITICAL,
                                    SiteStatus.OFFLINE, reason, T0))
-    hook.gate.set()
+    start_sender()
     notifier.close(timeout_s=5)
     return hook
 
 
 def test_chat_webhook_coalesces_a_storm_into_few_messages_in_order():
     hook = _storm("https://hooks.slack.com/services/x")
-    # 1 (sent before the storm queued up) + 25 + 14 (max_batch=25), instead of 40 posts.
-    assert len(hook.texts) == 3
-    assert hook.texts[1].startswith("25 alert updates:")
+    assert len(hook.texts) == 2  # 25 + 15 (max_batch=25), instead of 40 posts
+    assert hook.texts[0].startswith("25 alert updates:") and hook.texts[1].startswith("15 alert updates:")
     assert hook.sites() == [f"HOU-{i:03d}" for i in range(40)]  # nothing lost or reordered
 
 
 def test_discord_batches_respect_its_2000_character_limit():
     hook = _storm("https://discord.com/api/webhooks/1/x", reason="latency 412ms > 150ms; " * 4)
     assert all(len(t) <= 2000 for t in hook.texts)
-    assert len(hook.texts) > 3  # the size limit, not max_batch, split these
+    assert len(hook.texts) > 2  # the size limit, not max_batch, split these
     assert hook.sites() == [f"HOU-{i:03d}" for i in range(40)]
 
 
