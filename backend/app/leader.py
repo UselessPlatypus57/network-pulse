@@ -67,6 +67,9 @@ class LeaderLock:
         self.key = key
         self.enabled = engine.dialect.name == "postgresql"
         self._conn: Connection | None = None
+        #: Whether the last ensure() reached the database (None: not checked, e.g. SQLite).
+        #: A follower that can reach it is still "listening"; see MonitorState.
+        self.reachable: bool | None = None
 
     @property
     def is_leader(self) -> bool:
@@ -81,6 +84,7 @@ class LeaderLock:
             try:
                 self._conn.execute(text("SELECT 1"))
                 self._conn.commit()
+                self.reachable = True
                 return True
             except Exception:
                 log.warning("lost the leader lock: its database connection failed")
@@ -95,7 +99,9 @@ class LeaderLock:
             if conn is not None:
                 conn.invalidate()
                 conn.close()
+            self.reachable = False
             return False
+        self.reachable = True
         if got:
             self._conn = conn
             return True

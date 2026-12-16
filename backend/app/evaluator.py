@@ -50,6 +50,39 @@ class MonitorState:
     role: str = "starting"  # "leader" | "follower"
     leader_since: datetime | None = None
     term: Term | None = None  # the leadership term this process has claimed, if any
+    # Start of the current unbroken stretch of database contact, and the last
+    # contact (a successful tick, or a follower's successful lock check).
+    listening_since: datetime | None = None
+    last_contact: datetime | None = None
+
+    def listening_from(self, now: datetime, max_gap: timedelta) -> datetime:
+        """When we started listening, if we are in contact at ``now``.
+
+        Site silence is only counted from here (see ``health.classify``). This
+        used to be process start, which covered a restart but not a database
+        outage with the process still running: ingest and evaluation both
+        failed meanwhile, and the first tick after recovery saw every site
+        silent for the whole outage and paged the entire fleet OFFLINE, before
+        the collectors had redelivered their buffered readings.
+
+        A gap of up to ``max_gap`` without contact (a failed tick or two) does
+        not restart the clock. Otherwise an evaluator failing now and then would
+        keep postponing the detection of a site that really went silent.
+        """
+        if self.last_contact is None or now - self.last_contact > max_gap:
+            return now
+        return self.listening_since or now
+
+    def heard(self, now: datetime, max_gap: timedelta) -> None:
+        """Record database contact at ``now``."""
+        since = self.listening_from(now, max_gap)
+        if since == now and self.last_contact is not None:
+            log.warning(
+                "no database contact for %.0fs; counting site silence from now, so sites aren't "
+                "blamed for readings that couldn't be stored", (now - self.last_contact).total_seconds()
+            )
+        self.listening_since = since
+        self.last_contact = now
 
 
 monitor_state = MonitorState()
@@ -227,17 +260,29 @@ def _set_role(is_leader: bool) -> None:
     obs.IS_LEADER.set(1 if is_leader else 0)
 
 
+def max_blind_gap(cfg: Settings) -> timedelta:
+    """Longest loss of database contact that doesn't restart the silence clock.
+
+    Half the staleness budget: a shorter gap still leaves collectors the other
+    half to redeliver what they buffered before a site is called silent.
+    """
+    return timedelta(seconds=cfg.stale_after_s / 2)
+
+
 def run_once(cfg: Settings = settings, notifier: Notifier | None = None) -> list[Transition]:
     started = time.perf_counter()
+    now = utcnow()
+    max_gap = max_blind_gap(cfg)
     with SessionLocal() as db:
         try:
             term = monitor_state.term or _claim_term()
             # Each write transaction begins by proving we're still the leader of
             # record, and holds that proof (a row lock) until it commits.
             fence(db, term)
-            transitions = evaluate_all(db, cfg, listening_since=monitor_state.started_at)
+            transitions = evaluate_all(db, cfg, now=now, listening_since=monitor_state.listening_from(now, max_gap))
             fence(db, term)
             process_transitions(db, transitions, notifier or default_notifier)
+            monitor_state.heard(now, max_gap)  # only once the tick has committed
             if monitor_state.runs % 60 == 0:
                 prune_old_samples(db, cfg)
             update_gauges(db)
@@ -278,6 +323,10 @@ async def evaluation_loop(cfg: Settings = settings) -> None:
             _set_role(is_leader)
             if is_leader:
                 await asyncio.to_thread(run_once, cfg)
+            elif leader_lock.reachable:
+                # Another replica leads, and ingest works: we are listening too, so a
+                # takeover continues the stretch instead of granting sites fresh grace.
+                monitor_state.heard(utcnow(), max_blind_gap(cfg))
             # Sleep only for what's left of the interval, so ticks stay on a fixed
             # cadence. (Sleeping a full interval *after* each run made the real period
             # interval + run time: 10 ticks/min instead of 12 at 10k sites.)

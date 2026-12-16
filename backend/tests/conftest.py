@@ -28,6 +28,7 @@ def fresh_db() -> Iterator[None]:
     Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
     monitor_state.term = None  # a leader term claimed in a previous test's database
+    monitor_state.listening_since = monitor_state.last_contact = None
     yield
 
 
