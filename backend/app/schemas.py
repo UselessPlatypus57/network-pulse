@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
 
 from app.models import SiteStatus
 
@@ -52,9 +53,25 @@ class SiteOut(BaseModel):
         return v
 
 
+def _assume_utc(v: datetime) -> datetime:
+    """Read a timestamp without a timezone as UTC, the API's documented convention.
+
+    Left naive, the first comparison with the server's (aware) clock raised
+    TypeError, so the whole batch failed with HTTP 500. Collectors rightly retry
+    5xx and deliver in order, so one such reading blocked everything queued
+    behind it until the collector's buffer overflowed.
+    """
+    return v.replace(tzinfo=UTC) if v.tzinfo is None else v
+
+
+UtcDatetime = Annotated[datetime, AfterValidator(_assume_utc)]
+
+
 class MetricIn(BaseModel):
     site_id: str = Field(min_length=1, max_length=32)
-    ts: datetime | None = Field(default=None, description="Sample time (UTC). Defaults to server receive time.")
+    ts: UtcDatetime | None = Field(
+        default=None, description="Sample time (UTC if no offset is given). Defaults to server receive time."
+    )
     latency_ms: float = Field(ge=0, le=60_000)
     packet_loss_pct: float = Field(ge=0, le=100)
     availability_pct: float = Field(ge=0, le=100)
@@ -62,16 +79,11 @@ class MetricIn(BaseModel):
 
 class MetricBatch(BaseModel):
     samples: list[MetricIn] = Field(min_length=1, max_length=5_000)
-    sent_at: datetime | None = Field(
+    sent_at: UtcDatetime | None = Field(
         default=None,
         description="The collector's clock when it sent this request (stamp it again on every retry). "
         "Lets the server measure and correct a collector clock that is off.",
     )
-
-    @field_validator("sent_at")
-    @classmethod
-    def _assume_utc(cls, v: datetime | None) -> datetime | None:
-        return v.replace(tzinfo=UTC) if v is not None and v.tzinfo is None else v
 
 
 class IngestResult(BaseModel):

@@ -132,3 +132,29 @@ def test_correction_does_not_flap_at_the_tolerance_edge():
         stored = clock_correction(estimate, stored)
         seen.append(stored)
     assert seen == [5.01] * 5
+
+
+def test_timestamp_without_timezone_is_read_as_utc(client, db, server, site):
+    """Regression: a naive ts raised TypeError comparing with our aware clock,
+    so the batch got HTTP 500. Collectors retry 5xx in order, so that one
+    reading blocked all of the collector's data behind it."""
+    naive = tick(0).replace(tzinfo=None).isoformat()  # "2026-01-01T12:00:00", no Z
+    r = client.post("/api/v1/metrics", json={"samples": [{**reading(), "ts": naive}], "sent_at": naive})
+    assert r.status_code == 202 and r.json()["accepted"] == 1
+    # Same instant as the explicit-UTC form, so that form is recognised as a duplicate.
+    again = client.post("/api/v1/metrics", json={"samples": [reading(ts=tick(0))]}).json()
+    assert again["duplicates"] == 1
+    assert db.query(MetricSample).one().ts == tick(0)
+
+
+def test_collector_on_local_time_without_offsets_is_corrected(client, db, server, site):
+    """A collector writing Houston wall-clock time with no offset reads as UTC
+    six hours behind. sent_at is written the same way, so the clock correction
+    measures the six hours and removes them."""
+    local = timedelta(hours=-6)
+    server["now"] = tick(1)
+    stamp = (tick(1) + local).replace(tzinfo=None).isoformat()
+    body = {"samples": [{**reading(), "ts": stamp}], "sent_at": stamp}
+    assert client.post("/api/v1/metrics", json=body).status_code == 202
+    assert db.query(MetricSample).one().ts == tick(1)
+    assert db.get(Site, site).clock_offset_s == 6 * 3600

@@ -96,7 +96,7 @@ curl localhost:8080/api/v1/health/unhealthy
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/api/v1/metrics` | Ingest a batch of samples `{samples: [{site_id, latency_ms, packet_loss_pct, availability_pct, ts?}], sent_at?}`. Returns `accepted` / `duplicates` / `rejected`. Send `ts` so retries dedupe, and `sent_at` (your clock at send time, restamped on each retry) so the server can correct a clock that is off. |
+| `POST` | `/api/v1/metrics` | Ingest a batch of samples `{samples: [{site_id, latency_ms, packet_loss_pct, availability_pct, ts?}], sent_at?}`. Timestamps without an offset are read as UTC. Returns `accepted` / `duplicates` / `rejected`. Send `ts` so retries dedupe, and `sent_at` (your clock at send time, restamped on each retry) so the server can correct a clock that is off. |
 | `GET` | `/api/v1/health/unhealthy` | Degraded + offline sites, worst first, with reasons |
 | `GET` | `/api/v1/health/summary` | Counts by status, open alerts, evaluator liveness and current leader |
 | `GET` | `/api/v1/health/config` | Active thresholds and hysteresis settings |
