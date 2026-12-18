@@ -54,6 +54,10 @@ class Settings:
     clear_count: int = 4  # consecutive good evaluations before a site is marked better
     min_samples: int = 3  # fewer samples than this in the window = not enough evidence
     retention_hours: int = 24
+    # Most readings past retention deleted per evaluation tick: about 0.2 s on
+    # Postgres. At one tick per 5 s that's 10k rows/s, 5x the ingest rate of
+    # 10,000 sites, so a backlog drains instead of growing.
+    prune_batch: int = 50_000
 
     # Alerting
     webhook_url: str | None = None
@@ -75,6 +79,7 @@ class Settings:
             clear_count=_env_int("CLEAR_COUNT", cls.clear_count),
             min_samples=_env_int("MIN_SAMPLES", cls.min_samples),
             retention_hours=_env_int("RETENTION_HOURS", cls.retention_hours),
+            prune_batch=_env_int("PRUNE_BATCH", cls.prune_batch),
             webhook_url=os.getenv("WEBHOOK_URL") or None,
             cors_origins=tuple(o.strip() for o in origins.split(",") if o.strip())
             if origins

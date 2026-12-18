@@ -24,7 +24,7 @@ flowchart LR
 | Table | Purpose |
 |---|---|
 | `sites` | The site registry **plus its current health** (status, since, reasons, window medians, hysteresis counters). Denormalized on purpose: the dashboard lists every site with one indexed query, and hysteresis state survives a restart. |
-| `metric_samples` | Raw time series, indexed on `(site_id, ts)`. Pruned after 24 h. |
+| `metric_samples` | Raw time series, indexed on `(site_id, ts)`. Pruned after 24 h, at most 50,000 rows per evaluation tick. |
 | `alerts` | One row per incident: severity, state (open/resolved), reason, opened/resolved times. At most one open alert per site, **enforced by the database** with a partial unique index (`UNIQUE (site_id) WHERE state = 'open'`). |
 | `status_events` | Append-only log of confirmed status transitions, written in the same transaction as the status change. One row per *transition*, not per sample, so it stays tiny. It's the history behind uptime and MTTR. |
 | `chaos_faults` | Injected faults the simulator applies. The monitor never reads this table. |
@@ -130,6 +130,7 @@ What's already in place:
 - Batched ingestion: one request and one transaction per collector tick, not per sample.
 - Ingestion doesn't evaluate, so ingest throughput and evaluation cost scale independently.
 - A composite `(site_id, ts)` index, 24 h retention, and a denormalized current-status row, so reads never scan history.
+- **Retention is deleted in bounded batches.** It used to be one `DELETE` inside the evaluation tick every 60 ticks, including the first tick after every start, which is exactly when a backlog is due: everything that aged out during the downtime, or after `RETENTION_HOURS` is lowered. Measured on Postgres with 20M expired readings (under 3 hours of a 10k-site fleet): **that tick took 9.2 s**, linear in the backlog, so a day's outage at 10k sites would mean about 80 s with no evaluation and the evaluator reported down after 15 s. Now each tick deletes at most 50,000 (`PRUNE_BATCH`). **Same backlog: slowest tick 695 ms, drained in 400 ticks (33 min)**, ingest unaffected. The capacity is 10k rows/s, 5× what 10k sites write, so retention keeps up. `network_pulse_samples_pruned_total` shows it working. Partitioning (item 4) would make this a `DROP` instead.
 - The dashboard's summary endpoint is a single `GROUP BY`.
 
 What I'd change, roughly in order (re-ordered by what the measurements showed):

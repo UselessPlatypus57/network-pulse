@@ -198,10 +198,29 @@ def evaluate_all(
 
 
 def prune_old_samples(db: Session, cfg: Settings, now: datetime | None = None) -> int:
+    """Delete readings past retention, at most ``cfg.prune_batch`` of them.
+
+    This runs inside the evaluation tick, so its cost must be bounded. It used
+    to be one unbounded DELETE every 60 ticks, including the first tick after
+    every start. That's fine in steady state (5 minutes of readings) but not
+    after downtime or a lowered RETENTION_HOURS, when everything that aged out
+    meanwhile is due at once. Measured on Postgres: 20M expired readings
+    stalled that tick for 9.2 s, linear in the backlog. A 10,000-site fleet
+    writes 7.2M readings an hour, so a day's outage would mean ~80 s with no
+    evaluation, and the evaluator reported down after 15 s.
+
+    Bounded, it runs every tick and a backlog drains over many ticks instead:
+    the same 20M took 400 ticks, the slowest 695 ms.
+    """
     cutoff = (now or utcnow()) - timedelta(hours=cfg.retention_hours)
-    result = db.execute(delete(MetricSample).where(MetricSample.ts < cutoff))
+    doomed = select(MetricSample.id).where(MetricSample.ts < cutoff).limit(cfg.prune_batch).scalar_subquery()
+    result = db.execute(
+        delete(MetricSample).where(MetricSample.id.in_(doomed)).execution_options(synchronize_session=False)
+    )
     db.commit()
-    return result.rowcount or 0
+    deleted = result.rowcount or 0
+    obs.SAMPLES_PRUNED.inc(deleted)
+    return deleted
 
 
 def update_gauges(db: Session) -> None:
@@ -283,8 +302,7 @@ def run_once(cfg: Settings = settings, notifier: Notifier | None = None) -> list
             fence(db, term)
             process_transitions(db, transitions, notifier or default_notifier)
             monitor_state.heard(now, max_gap)  # only once the tick has committed
-            if monitor_state.runs % 60 == 0:
-                prune_old_samples(db, cfg)
+            prune_old_samples(db, cfg)
             update_gauges(db)
             for t in transitions:
                 obs.TRANSITIONS.labels(t.current.value).inc()

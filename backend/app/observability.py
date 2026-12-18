@@ -25,6 +25,7 @@ SAMPLES_DUPLICATE = Counter(
     "network_pulse_samples_duplicate_total", "Samples already stored (retried batches), ignored"
 )
 SAMPLES_REJECTED = Counter("network_pulse_samples_rejected_total", "Metric samples rejected (unknown site)")
+SAMPLES_PRUNED = Counter("network_pulse_samples_pruned_total", "Metric samples deleted for being past retention")
 
 EVALUATION_DURATION = Histogram(
     "network_pulse_evaluation_duration_seconds", "Time to evaluate every site once",
